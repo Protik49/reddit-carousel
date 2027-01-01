@@ -36,22 +36,23 @@ def http_json(
     headers: dict | None = None,
     form_data: dict | None = None,
     retries: int = 3,
+    method: str | None = None,
 ) -> dict:
     if form_data is not None:
         data = urllib.parse.urlencode(form_data).encode("utf-8")
         req_headers = {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})}
-        method = "POST"
+        req_method = method or "POST"
     elif payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers = {"Content-Type": "application/json", **(headers or {})}
-        method = "POST"
+        req_method = method or "POST"
     else:
         data = None
         req_headers = headers or {}
-        method = "GET"
+        req_method = method or "GET"
 
     for attempt in range(retries):
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=req_method)
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -269,18 +270,14 @@ def gh_put_file(file_path: Path, repo_path: str, repo: str, token: str, public_b
     body: dict = {"message": f"slides: add {repo_path}", "content": base64.b64encode(file_path.read_bytes()).decode("ascii")}
     if sha:
         body["sha"] = sha
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="PUT", headers={**headers, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
+    res = http_json(url, payload=body, headers=headers, method="PUT")
     return f"{public_base.rstrip('/')}/{repo_path.lstrip('/')}", res["content"]["sha"]
 
 
 def gh_delete_file(repo_path: str, sha: str, repo: str, token: str) -> None:
     url = f"https://api.github.com/repos/{repo}/contents/{repo_path.lstrip('/')}"
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "reddit-carousel", "Content-Type": "application/json"}
-    req = urllib.request.Request(url, data=json.dumps({"message": f"slides: clean {repo_path}", "sha": sha}).encode(), method="DELETE", headers=headers)
-    with urllib.request.urlopen(req, timeout=60):
-        pass
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "reddit-carousel"}
+    http_json(url, payload={"message": f"slides: clean {repo_path}", "sha": sha}, headers=headers, method="DELETE")
 
 
 def wait_url_200(url: str, timeout_s: int = 120) -> None:
@@ -417,9 +414,11 @@ def run_cycle(args: argparse.Namespace, conn: sqlite3.Connection) -> None:
         api_key = os.environ.get("MONID_API_KEY")
         if not api_key:
             raise SystemExit("Set MONID_API_KEY first.")
-        posts = pick_top_posts(args.subreddit, conn, api_key, args.top)
+        posts = pick_top_posts(args.subreddit, conn, api_key, 25)
         jobs = []
         for p in posts:
+            if len(jobs) >= args.top:
+                break
             try:
                 jobs.append((p, fetch_comments(p["id"], args.slides, api_key)))
             except Exception as exc:
