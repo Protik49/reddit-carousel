@@ -510,7 +510,7 @@ def main() -> None:
     p.add_argument("--sec-per-slide", type=float, default=3.0)
     p.add_argument("--space-minutes", type=float, default=float(os.environ.get("SPACE_MINUTES", "0")), help="Delay between posts")
     p.add_argument("--serve", action="store_true", default=in_container, help="Serve public/ and /slides/* on PORT")
-    p.add_argument("--loop-hours", type=float, default=24.0 if in_container else 0.0, help="Repeat cycle every N hours")
+    p.add_argument("--loop-hours", type=float, default=float(os.environ.get("LOOP_HOURS", "8" if in_container else "0")), help="Repeat cycle every N hours")
     p.add_argument("--auth-code", help="Exchange TikTok OAuth code and store refresh_token")
     p.add_argument("--redirect-uri", default="http://localhost:8080/callback")
     p.add_argument("--demo-json", help="Optional local JSON {post, comments} for offline test")
