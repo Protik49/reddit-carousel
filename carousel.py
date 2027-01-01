@@ -1,6 +1,7 @@
 """Fault-tolerant Reddit-to-TikTok/Reels autopilot using Monid free API."""
 
 import argparse
+import base64
 import datetime
 import hashlib
 import hmac
@@ -257,6 +258,44 @@ def s3_put_file(file_path: Path, key: str, content_type: str) -> str:
     return f"{public_base}/{key.lstrip('/')}"
 
 
+def gh_put_file(file_path: Path, repo_path: str, repo: str, token: str, public_base: str) -> tuple[str, str]:
+    url = f"https://api.github.com/repos/{repo}/contents/{repo_path.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "reddit-carousel"}
+    sha = None
+    try:
+        sha = http_json(url, headers=headers, retries=1).get("sha")
+    except RuntimeError:
+        pass
+    body: dict = {"message": f"slides: add {repo_path}", "content": base64.b64encode(file_path.read_bytes()).decode("ascii")}
+    if sha:
+        body["sha"] = sha
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="PUT", headers={**headers, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    return f"{public_base.rstrip('/')}/{repo_path.lstrip('/')}", res["content"]["sha"]
+
+
+def gh_delete_file(repo_path: str, sha: str, repo: str, token: str) -> None:
+    url = f"https://api.github.com/repos/{repo}/contents/{repo_path.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "reddit-carousel", "Content-Type": "application/json"}
+    req = urllib.request.Request(url, data=json.dumps({"message": f"slides: clean {repo_path}", "sha": sha}).encode(), method="DELETE", headers=headers)
+    with urllib.request.urlopen(req, timeout=60):
+        pass
+
+
+def wait_url_200(url: str, timeout_s: int = 120) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=15) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(5)
+    raise TimeoutError(f"GitHub Pages did not serve {url} within {timeout_s}s")
+
+
 def get_tiktok_token(conn: sqlite3.Connection) -> str | None:
     client_key = os.environ.get("TIKTOK_CLIENT_KEY")
     client_secret = os.environ.get("TIKTOK_CLIENT_SECRET")
@@ -388,11 +427,14 @@ def run_cycle(args: argparse.Namespace, conn: sqlite3.Connection) -> None:
 
     base_url = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
     use_r2 = all(os.environ.get(k) for k in ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "PUBLIC_BASE_URL"))
+    gh_token, gh_repo = os.environ.get("GH_TOKEN"), os.environ.get("GH_REPO", "Protik49/reddit-carousel")
+    use_gh = bool(gh_token and base_url)
     tt_token = get_tiktok_token(conn) if not args.demo_json else None
     ig_id, ig_token = os.environ.get("IG_USER_ID"), os.environ.get("IG_ACCESS_TOKEN")
 
     for idx, (post, comments) in enumerate(jobs):
         post_dir = Path(args.out) / post["id"]
+        gh_uploaded: list[tuple[str, str]] = []
         try:
             slides = render_carousel(post, comments, post_dir)
             reel = None
@@ -405,6 +447,15 @@ def run_cycle(args: argparse.Namespace, conn: sqlite3.Connection) -> None:
             if use_r2:
                 slide_urls = [s3_put_file(s, f"{post['id']}/{s.name}", "image/jpeg") for s in slides]
                 reel_url = s3_put_file(reel, f"{post['id']}/{reel.name}", "video/mp4") if reel else ""
+            elif use_gh and tt_token:
+                slide_urls = []
+                for s in slides:
+                    rpath = f"slides/{post['id']}/{s.name}"
+                    u, sha = gh_put_file(s, rpath, gh_repo, gh_token, base_url)
+                    slide_urls.append(u)
+                    gh_uploaded.append((rpath, sha))
+                wait_url_200(slide_urls[-1])
+                reel_url = ""
             elif base_url:
                 slide_urls = [f"{base_url}/slides/{post['id']}/{s.name}" for s in slides]
                 reel_url = f"{base_url}/slides/{post['id']}/{reel.name}" if reel else ""
@@ -427,6 +478,12 @@ def run_cycle(args: argparse.Namespace, conn: sqlite3.Connection) -> None:
         except Exception as exc:
             set_post_status(conn, post["id"], "failed")
             print(f"Failed {post['id']}: {exc}", flush=True)
+        finally:
+            for rpath, sha in gh_uploaded:
+                try:
+                    gh_delete_file(rpath, sha, gh_repo, gh_token)
+                except Exception as exc:
+                    print(f"Cleanup warning {rpath}: {exc}", flush=True)
 
 
 def load_dotenv(path: Path) -> None:
